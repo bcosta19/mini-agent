@@ -11,6 +11,10 @@ from .local_model import LocalModelClient
 SUPPORTED_EXTENSIONS = frozenset({".txt", ".md", ".markdown", ".rst", ".json", ".csv"})
 
 
+class ReadPermissionDenied(RuntimeError):
+    """Raised when the user does not approve reading local documents."""
+
+
 @dataclass(frozen=True)
 class DocumentInfo:
     """Metadata and bounded text content for one discovered document."""
@@ -40,6 +44,7 @@ class DocumentAgent:
         max_chars_per_document: int = 12_000,
         max_prompt_chars: int = 60_000,
         trace: Callable[[str], None] | None = None,
+        ask_permission: Callable[[str], bool] | None = None,
     ) -> None:
         if max_chars_per_document <= 0 or max_prompt_chars <= 0:
             raise ValueError("character limits must be positive")
@@ -51,14 +56,19 @@ class DocumentAgent:
         self.max_chars_per_document = max_chars_per_document
         self.max_prompt_chars = max_prompt_chars
         self.trace = trace or (lambda _message: None)
+        self.ask_permission = ask_permission
 
     def list_documents(self, root: Path) -> list[DocumentInfo]:
         """Recursively discover readable UTF-8 documents below ``root``."""
         self.trace(f"scan:start root={root}")
+        action = f"read documents under {root}"
+        self.trace(f"read:permission-required action={action!r}")
+        if self.ask_permission is not None and not self.ask_permission(action):
+            self.trace("read:denied")
+            raise ReadPermissionDenied(f"read denied: {root}")
+        self.trace("read:approved")
         if not root.exists():
             raise FileNotFoundError(f"document root does not exist: {root}")
-        if not root.is_dir():
-            raise NotADirectoryError(f"document root is not a directory: {root}")
 
         documents: list[DocumentInfo] = []
         skipped = 0

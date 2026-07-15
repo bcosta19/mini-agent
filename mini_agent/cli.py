@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from .agent import DocumentAgent
+from .agent import DocumentAgent, ReadPermissionDenied
 from .commands import CommandPermissionDenied, CommandResult, CommandRunner
 from .local_model import LocalModelClient, LocalModelError
 
@@ -85,11 +85,11 @@ def _trace(enabled: bool):
     return emit
 
 
-def _ask_permission(command: str) -> bool:
+def _ask_permission(action: str) -> bool:
     """Ask on stderr/stdin and deny on EOF or any answer other than yes."""
     print("\nPERMISSION REQUIRED", file=sys.stderr)
-    print(f"The agent wants to execute: {command}", file=sys.stderr)
-    print("This command will run without a shell. Approve? [y/N] ", end="", file=sys.stderr)
+    print(f"The agent wants to perform: {action}", file=sys.stderr)
+    print("Approve? [y/N] ", end="", file=sys.stderr)
     try:
         answer = input()
     except EOFError:
@@ -151,6 +151,7 @@ def main(argv: list[str] | None = None) -> int:
             max_chars_per_document=args.max_document_chars,
             max_prompt_chars=args.max_prompt_chars,
             trace=trace,
+            ask_permission=_ask_permission,
         )
         documents = agent.list_documents(args.root)
         runner = CommandRunner(ask_permission=_ask_permission, trace=trace)
@@ -171,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(summary)
         trace("agent:finished")
         return 0
-    except CommandPermissionDenied as exc:
+    except (CommandPermissionDenied, ReadPermissionDenied) as exc:
         print(f"Permission denied: {exc}", file=sys.stderr)
         return 3
     except (FileNotFoundError, NotADirectoryError, OSError, ValueError, LocalModelError) as exc:

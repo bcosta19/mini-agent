@@ -1,6 +1,6 @@
 """Study implementation of a local-model document agent."""
 
-from .agent import DocumentAgent, DocumentInfo
+from .agent import DocumentAgent, DocumentInfo, ReadPermissionDenied
 from .commands import CommandPermissionDenied, CommandResult, CommandRunner
 from .local_model import LocalModelClient
 
@@ -10,5 +10,6 @@ __all__ = [
     "CommandRunner",
     "DocumentAgent",
     "DocumentInfo",
+    "ReadPermissionDenied",
     "LocalModelClient",
 ]
