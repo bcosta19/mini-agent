@@ -10,7 +10,7 @@ It is a small Python agent in which the local LLM can request tools:
 4. The agent asks permission for each file and returns the approved contents.
 5. The LLM produces a study summary.
 
-Use `--verbose` to visualize every LLM request, tool request, permission check, and tool result.
+Use `--verbose` to visualize every LLM request, model answer, tool request, permission check, and tool result.
 
 ## Run
 
@@ -24,6 +24,9 @@ You will see events similar to:
 
 ```text
 [agent] llm:request round=1 messages=2 tools=2
+[agent] llm:answer:start
+[agent] llm:answer I will inspect the available documents.
+[agent] llm:answer:end
 [agent] llm:tool-request name=list_documents arguments={}
 [agent] llm:tool-result name=list_documents chars=...
 [agent] llm:request round=2 messages=4 tools=2

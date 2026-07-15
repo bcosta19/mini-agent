@@ -231,6 +231,11 @@ class ToolAgent:
         for round_number in range(1, self.max_rounds + 1):
             self.trace(f"llm:request round={round_number} messages={len(messages)} tools=2")
             response = self.model.chat(messages, tools=self.tools)
+            if response.content:
+                self.trace("llm:answer:start")
+                for line in response.content.splitlines() or [response.content]:
+                    self.trace(f"llm:answer {line}")
+                self.trace("llm:answer:end")
             calls = response.tool_calls
             if not calls:
                 if not response.content:
