@@ -5,7 +5,7 @@ This repository is only for my personal study of how agents work.
 It is a small Python agent that:
 
 1. Lists local text documents.
-2. Asks permission before reading the document directory and files.
+2. Asks permission before reading the document directory and each document file.
 3. Sends their contents to a local Ollama model.
 4. Prints a study summary.
 5. Shows its steps with `--verbose`.

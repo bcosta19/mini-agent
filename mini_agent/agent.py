@@ -75,6 +75,14 @@ class DocumentAgent:
         for path in sorted(root.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in self.extensions:
                 continue
+            relative_path = path.relative_to(root).as_posix()
+            action = f"read document {relative_path}"
+            self.trace(f"read:permission-required action={action!r}")
+            if self.ask_permission is not None and not self.ask_permission(action):
+                skipped += 1
+                self.trace(f"read:denied path={relative_path}")
+                continue
+            self.trace(f"read:approved path={relative_path}")
             try:
                 raw = path.read_bytes()
                 text = raw.decode("utf-8")
