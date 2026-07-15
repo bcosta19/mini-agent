@@ -2,7 +2,8 @@
 
 from .agent import DocumentAgent, DocumentInfo, ReadPermissionDenied
 from .commands import CommandPermissionDenied, CommandResult, CommandRunner
-from .local_model import LocalModelClient
+from .local_model import ChatResponse, LocalModelClient
+from .tool_agent import ToolAgent, ToolAgentResult
 
 __all__ = [
     "CommandPermissionDenied",
@@ -11,5 +12,8 @@ __all__ = [
     "DocumentAgent",
     "DocumentInfo",
     "ReadPermissionDenied",
+    "ChatResponse",
+    "ToolAgent",
+    "ToolAgentResult",
     "LocalModelClient",
 ]

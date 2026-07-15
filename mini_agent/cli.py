@@ -10,6 +10,7 @@ from pathlib import Path
 from .agent import DocumentAgent, ReadPermissionDenied
 from .commands import CommandPermissionDenied, CommandResult, CommandRunner
 from .local_model import LocalModelClient, LocalModelError
+from .tool_agent import ToolAgent
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -27,7 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         default=None,
-        help="local model name (default: LOCAL_MODEL or llama3.2:3b)",
+        help="local model name (default: LOCAL_MODEL or llama3.2:latest)",
     )
     parser.add_argument(
         "--url",
@@ -146,21 +147,30 @@ def main(argv: list[str] | None = None) -> int:
             model = LocalModelClient(
                 model=model.model, base_url=args.url.rstrip("/"), timeout=model.timeout
             )
-        agent = DocumentAgent(
-            model,
-            max_chars_per_document=args.max_document_chars,
-            max_prompt_chars=args.max_prompt_chars,
-            trace=trace,
-            ask_permission=_ask_permission,
-        )
-        documents = agent.list_documents(args.root)
+        if args.list_only:
+            agent = DocumentAgent(
+                model,
+                max_chars_per_document=args.max_document_chars,
+                max_prompt_chars=args.max_prompt_chars,
+                trace=trace,
+                ask_permission=_ask_permission,
+            )
+            documents = agent.list_documents(args.root)
+            summary = ""
+        else:
+            tool_agent = ToolAgent(
+                model,
+                args.root,
+                max_chars_per_document=args.max_document_chars,
+                trace=trace,
+                ask_permission=_ask_permission,
+            )
+            result = tool_agent.run()
+            documents = result.documents
+            summary = result.summary
         runner = CommandRunner(ask_permission=_ask_permission, trace=trace)
         for command in args.command:
             command_results.append(runner.run(command, cwd=args.command_cwd))
-
-        summary = ""
-        if not args.list_only:
-            summary = agent.summarize(documents)
 
         if args.json:
             print(_json_output(documents, summary, command_results))

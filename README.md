@@ -2,33 +2,36 @@
 
 This repository is only for my personal study of how agents work.
 
-It is a small Python agent that:
+It is a small Python agent in which the local LLM can request tools:
 
-1. Lists local text documents.
-2. Asks permission before reading the document directory and each document file.
-3. Sends their contents to a local Ollama model.
-4. Prints a study summary.
-5. Shows its steps with `--verbose`.
-6. Asks for permission before running any explicit command.
+1. The LLM requests `list_documents`.
+2. The agent asks permission and lists available documents.
+3. The LLM requests `read_document` for the files it wants to inspect.
+4. The agent asks permission for each file and returns the approved contents.
+5. The LLM produces a study summary.
+
+Use `--verbose` to visualize every LLM request, tool request, permission check, and tool result.
 
 ## Run
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e .
-.venv/bin/mini-agent ./documents --verbose
+.venv/bin/mini-agent ./documents --verbose --model llama3.2:latest
 ```
 
-Choose a locally installed model if needed:
+You will see events similar to:
 
-```bash
-.venv/bin/mini-agent ./documents --model qwen2.5:0.5b
+```text
+[agent] llm:request round=1 messages=2 tools=2
+[agent] llm:tool-request name=list_documents arguments={}
+[agent] llm:tool-result name=list_documents chars=...
+[agent] llm:request round=2 messages=4 tools=2
+[agent] llm:tool-request name=read_document arguments={'path': 'notes.md'}
 ```
 
-The agent does not run commands unless `--command` is provided, and every command requires approval:
+Answer `y` to approve a tool action or anything else to deny it. Explicit commands also require permission:
 
 ```bash
 .venv/bin/mini-agent ./documents --list-only --command "pwd"
 ```
-
-Answer `y` to approve or anything else to deny.

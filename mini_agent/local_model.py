@@ -14,10 +14,19 @@ class LocalModelError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class LocalModelClient:
-    """Call an Ollama-compatible ``/api/generate`` endpoint."""
+class ChatResponse:
+    """Normalized Ollama chat response, including native tool calls."""
 
-    model: str = "llama3.2:3b"
+    content: str
+    tool_calls: list[dict[str, object]]
+    raw_message: dict[str, object]
+
+
+@dataclass(frozen=True)
+class LocalModelClient:
+    """Call an Ollama-compatible ``/api/generate`` or ``/api/chat`` endpoint."""
+
+    model: str = "llama3.2:latest"
     base_url: str = "http://127.0.0.1:11434"
     timeout: float = 120.0
 
@@ -25,18 +34,14 @@ class LocalModelClient:
     def from_environment(cls, model: str | None = None) -> "LocalModelClient":
         """Build a client from ``LOCAL_MODEL_*`` variables."""
         base_url = os.getenv("LOCAL_MODEL_URL", "http://127.0.0.1:11434").rstrip("/")
-        selected_model = model or os.getenv("LOCAL_MODEL", "llama3.2:3b")
+        selected_model = model or os.getenv("LOCAL_MODEL", "llama3.2:latest")
         timeout = float(os.getenv("LOCAL_MODEL_TIMEOUT", "120"))
         return cls(model=selected_model, base_url=base_url, timeout=timeout)
 
-    def generate(self, prompt: str) -> str:
-        """Generate a non-streaming answer from the local model."""
-        payload = json.dumps(
-            {"model": self.model, "prompt": prompt, "stream": False}
-        ).encode("utf-8")
+    def _post(self, endpoint: str, payload: dict[str, object]) -> dict[str, object]:
         request = Request(
-            f"{self.base_url}/api/generate",
-            data=payload,
+            f"{self.base_url}{endpoint}",
+            data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -54,8 +59,45 @@ class LocalModelClient:
             ) from exc
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise LocalModelError("local model returned invalid JSON") from exc
+        if not isinstance(body, dict):
+            raise LocalModelError("local model returned a non-object JSON response")
+        return body
 
+    def generate(self, prompt: str) -> str:
+        """Generate a non-streaming answer from the local model."""
+        body = self._post(
+            "/api/generate",
+            {"model": self.model, "prompt": prompt, "stream": False},
+        )
         answer = body.get("response")
         if not isinstance(answer, str) or not answer.strip():
             raise LocalModelError("local model response did not contain text in 'response'")
         return answer.strip()
+
+    def chat(
+        self,
+        messages: list[dict[str, object]],
+        *,
+        tools: list[dict[str, object]] | None = None,
+    ) -> ChatResponse:
+        """Send one native Ollama chat turn and return text/tool calls."""
+        payload: dict[str, object] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = tools
+        body = self._post("/api/chat", payload)
+        message = body.get("message")
+        if not isinstance(message, dict):
+            raise LocalModelError("local model response did not contain a chat message")
+        content = message.get("content", "")
+        tool_calls = message.get("tool_calls", [])
+        if not isinstance(content, str) or not isinstance(tool_calls, list):
+            raise LocalModelError("local model returned an invalid chat message")
+        return ChatResponse(
+            content=content.strip(),
+            tool_calls=[call for call in tool_calls if isinstance(call, dict)],
+            raw_message=message,
+        )
