@@ -37,6 +37,7 @@ class ToolAgent:
             raise ValueError("tool-agent limits must be positive")
         self.model = model
         self.root = root
+        self.workspace_root = root.resolve()
         self.ask_permission = ask_permission
         self.trace = trace or (lambda _message: None)
         self.max_chars_per_document = max_chars_per_document
@@ -46,16 +47,26 @@ class ToolAgent:
 
     @property
     def tools(self) -> list[dict[str, object]]:
-        """Native Ollama function declarations supplied to the model."""
+        """Native tool declarations supplied to the model."""
         return [
             {
                 "type": "function",
                 "function": {
                     "name": "list_documents",
-                    "description": "List supported documents under the configured study directory. Call this first.",
+                    "description": (
+                        "List supported documents. Optionally provide a directory path "
+                        "relative to the workspace; call this first."
+                    ),
                     "parameters": {
                         "type": "object",
-                        "properties": {},
+                        "properties": {
+                            "directory": {
+                                "type": "string",
+                                "description": (
+                                    "Optional directory path to scan, such as ./examples"
+                                ),
+                            },
+                        },
                     },
                 },
             },
@@ -87,20 +98,38 @@ class ToolAgent:
             return True
         return self.ask_permission(action)
 
-    def _list_documents(self) -> dict[str, object]:
-        action = f"list documents under {self.root}"
+    def _list_documents(
+        self, arguments: dict[str, object] | None = None
+    ) -> dict[str, object]:
+        arguments = arguments or {}
+        requested_directory = arguments.get("directory")
+        target = self.root
+        if requested_directory is not None:
+            if not isinstance(requested_directory, str) or not requested_directory.strip():
+                return {"ok": False, "error": "directory must be a non-empty string"}
+            candidate = Path(requested_directory).expanduser()
+            if not candidate.is_absolute():
+                candidate = self.workspace_root / candidate
+            target = candidate.resolve()
+            try:
+                target.relative_to(self.workspace_root)
+            except ValueError:
+                return {"ok": False, "error": "directory must stay inside the workspace"}
+            self.root = target
+
+        action = f"list documents under {target}"
         self.trace(f"tool:permission-required name=list_documents action={action!r}")
         if not self._approved(action):
             self.trace("tool:denied name=list_documents")
             return {"ok": False, "error": "permission denied for listing documents"}
-        if not self.root.exists() or not self.root.is_dir():
-            return {"ok": False, "error": f"not a directory: {self.root}"}
+        if not target.exists() or not target.is_dir():
+            return {"ok": False, "error": f"not a directory: {target}"}
 
         entries: list[dict[str, object]] = []
-        for path in sorted(self.root.rglob("*")):
+        for path in sorted(target.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 continue
-            relative = path.relative_to(self.root).as_posix()
+            relative = path.relative_to(target).as_posix()
             entries.append(
                 {
                     "path": relative,
@@ -185,7 +214,7 @@ class ToolAgent:
 
     def _execute_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
         if name == "list_documents":
-            return self._list_documents()
+            return self._list_documents(arguments)
         if name == "read_document":
             return self._read_document(arguments)
         return {"ok": False, "error": f"unknown tool: {name}"}
@@ -204,25 +233,47 @@ class ToolAgent:
             return parsed if isinstance(parsed, dict) else {}
         return arguments if isinstance(arguments, dict) else {}
 
-    def run(self) -> ToolAgentResult:
-        """Run model -> tool request -> tool result until a final answer."""
+    def _tool_message(
+        self,
+        call: dict[str, object],
+        name: str,
+        result: dict[str, object],
+    ) -> dict[str, object]:
+        """Format tool output for the configured provider."""
+        message: dict[str, object] = {
+            "role": "tool",
+            "content": json.dumps(result, ensure_ascii=False),
+        }
+        if getattr(self.model, "provider", "ollama") == "openai":
+            call_id = call.get("id")
+            if isinstance(call_id, str) and call_id:
+                message["tool_call_id"] = call_id
+        else:
+            message["tool_name"] = name
+        return message
+
+
+    def run(self, request: str | None = None) -> ToolAgentResult:
+        """Run one model request through the tool loop."""
         if not self.root.exists() or not self.root.is_dir():
             raise FileNotFoundError(f"document root does not exist: {self.root}")
+        user_request = request or (
+            f"Study directory: {self.root}\nList its documents and summarize their contents."
+        )
         messages: list[dict[str, object]] = [
             {
                 "role": "system",
                 "content": (
                     "You are a study agent using tools. You MUST call list_documents first, "
-                    "then call read_document for the useful files. Do not invent file names or "
-                    "document contents. After reading enough, answer in Portuguese with a concise "
-                    "summary, main points, and concepts to review."
+                    "then call read_document for the useful files. The list_documents tool "
+                    "accepts an optional directory path relative to the workspace. Do not "
+                    "invent file names or document contents. After reading enough, answer in "
+                    "Portuguese with a concise summary, main points, and concepts to review."
                 ),
             },
             {
                 "role": "user",
-                "content": (
-                    f"Study directory: {self.root}\nList its documents and summarize their contents."
-                ),
+                "content": user_request,
             },
         ]
 
@@ -289,13 +340,7 @@ class ToolAgent:
                             for entry in entries
                             if isinstance(entry, dict) and isinstance(entry.get("path"), str)
                         } if isinstance(entries, list) else set()
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_name": name,
-                        "content": json.dumps(result, ensure_ascii=False),
-                    }
-                )
+                messages.append(self._tool_message(call, name, result))
                 self.trace(
                     f"llm:tool-result name={name} chars={len(json.dumps(result, ensure_ascii=False))}"
                 )
