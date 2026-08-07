@@ -79,7 +79,13 @@ class LocalModelClient:
         else:
             selected_url = base_url or os.getenv("LOCAL_MODEL_URL", "http://127.0.0.1:11434")
         selected_model = model or os.getenv("MODEL") or os.getenv("LOCAL_MODEL", "llama3.2:latest")
-        timeout = float(os.getenv("MODEL_TIMEOUT") or os.getenv("LOCAL_MODEL_TIMEOUT", "120"))
+        raw_timeout = os.getenv("MODEL_TIMEOUT") or os.getenv("LOCAL_MODEL_TIMEOUT", "120")
+        try:
+            timeout = float(raw_timeout)
+        except ValueError as exc:
+            raise ValueError(
+                f"valor inválido para MODEL_TIMEOUT: {raw_timeout!r}"
+            ) from exc
         return cls(
             model=selected_model,
             base_url=selected_url.rstrip("/"),

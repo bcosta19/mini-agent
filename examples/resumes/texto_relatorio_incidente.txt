@@ -1,0 +1,5 @@
+Relatório de incidente no sistema
+
+Na manhã de segunda-feira, usuários relataram lentidão ao acessar a página de emissão de documentos. A equipe técnica identificou que o servidor de banco de dados estava recebendo um número elevado de consultas repetidas, causando aumento no tempo de resposta.
+
+Como medida imediata, foi aplicado um cache temporário nas consultas mais frequentes e o serviço voltou ao funcionamento normal. A equipe ainda deverá revisar o código responsável pelas consultas, adicionar monitoramento de desempenho e criar testes de carga para evitar que o problema volte a ocorrer.

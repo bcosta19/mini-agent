@@ -32,7 +32,7 @@ class CommandRunner:
     def __init__(
         self,
         *,
-        ask_permission: Callable[[str], bool],
+        ask_permission: Callable[[str, str], bool],
         trace: Callable[[str], None] | None = None,
     ) -> None:
         self.ask_permission = ask_permission
@@ -48,7 +48,7 @@ class CommandRunner:
             raise ValueError("command cannot be empty")
 
         self.trace(f"command:permission-required command={command!r}")
-        if not self.ask_permission(command):
+        if not self.ask_permission(command, "command"):
             self.trace("command:denied")
             raise CommandPermissionDenied(f"command denied: {command}")
 

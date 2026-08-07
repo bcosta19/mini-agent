@@ -16,7 +16,7 @@ the command history:
 ```bash
 export MODEL_API_KEY="your-api-key"
 export MODEL="gpt-4o-mini"
-mini-agent ./documents --verbose
+mini-agent ./examples --verbose
 ```
 
 Configuration variables:
@@ -35,6 +35,28 @@ Use `--verbose` to visualize every model request, model answer, tool request,
 permission check, and tool result. Terminal output is colorized automatically;
 use `--color always` or `--color never` to override detection.
 
+## Permissions and useful options
+
+Every action (listing, reading, writing the summary, running a command) asks
+for permission first. Answers:
+
+- `s`/`sim`/`y`/`yes` approves that single action.
+- `a` approves that action type for the rest of the session.
+- Anything else (or EOF) denies it.
+
+Useful flags:
+
+- `--yes`/`-y` approves everything without asking (unsafe; for automation).
+- `--no-summary` prints the summary without writing it to a file.
+- `--max-rounds N` caps the tool-calling loop (default 8).
+- `--include-hidden` scans hidden files/directories too.
+- `--exclude PATTERN` skips matching paths (repeatable, glob syntax).
+- `--version` prints the version.
+
+Scans always skip `.git`, `.venv`, `__pycache__`, and `node_modules`.
+
+Exit codes: `0` success, `2` operational error, `3` permission denied.
+
 After each model run, the agent asks permission before writing the final
 summary to `summary.md` in the current directory. Override the destination
 with `--summary-file` (or `--output`):
@@ -48,7 +70,16 @@ with `--summary-file` (or `--output`):
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e .
-.venv/bin/mini-agent ./documents --verbose --model llama3.2:latest
+.venv/bin/mini-agent ./examples --verbose --model llama3.2:latest
+```
+
+## Tests
+
+Smoke tests exercise the tool loop with a fake model client (no network or
+model server needed):
+
+```bash
+.venv/bin/python tests/test_tool_agent.py
 ```
 
 ## Interactive chat
@@ -85,8 +116,10 @@ You will see events similar to:
 [agent] llm:tool-request name=read_document arguments={'path': 'notes.md'}
 ```
 
-Answer `y` to approve a tool action or anything else to deny it. Explicit commands also require permission:
+Answer `s` (or `y`) to approve a tool action, `a` to always approve that
+action type during the session, or anything else to deny it. Explicit commands
+also require permission:
 
 ```bash
-.venv/bin/mini-agent ./documents --list-only --command "pwd"
+.venv/bin/mini-agent ./examples --list-only --command "pwd"
 ```

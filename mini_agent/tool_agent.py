@@ -1,15 +1,79 @@
-"""An Ollama tool-calling loop for studying agent/tool interactions."""
+"""Tool-calling loop for studying agent/tool interactions with local models."""
 
 from __future__ import annotations
 
 import ast
+import fnmatch
 import json
-from dataclasses import dataclass
+import os
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
-from .agent import DocumentInfo, SUPPORTED_EXTENSIONS
 from .local_model import LocalModelClient, LocalModelError
+
+SUPPORTED_EXTENSIONS = frozenset({".txt", ".md", ".markdown", ".rst", ".json", ".csv"})
+DEFAULT_EXCLUDED_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", "node_modules"})
+
+
+@dataclass(frozen=True)
+class DocumentInfo:
+    """Metadata and bounded text content for one document read by the agent."""
+
+    path: str
+    extension: str
+    bytes: int
+    characters: int
+    content: str
+    truncated: bool = False
+
+    def as_public_dict(self) -> dict[str, object]:
+        """Return metadata suitable for CLI/JSON output, without document text."""
+        result = asdict(self)
+        result.pop("content")
+        return result
+
+
+def scan_documents(
+    root: Path,
+    *,
+    include_hidden: bool = False,
+    exclude_patterns: Iterable[str] = (),
+) -> list[dict[str, object]]:
+    """Return metadata for supported documents below ``root`` without reading them.
+
+    Hidden entries and common noise directories (``.git``, ``.venv``,
+    ``__pycache__``, ``node_modules``) are skipped unless requested.
+    ``exclude_patterns`` are glob patterns matched against the relative path.
+    """
+    patterns = list(exclude_patterns)
+    entries: list[dict[str, object]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if name not in DEFAULT_EXCLUDED_DIRS
+            and not name.endswith(".egg-info")
+            and (include_hidden or not name.startswith("."))
+        )
+        base = Path(dirpath)
+        for filename in sorted(filenames):
+            if not include_hidden and filename.startswith("."):
+                continue
+            path = base / filename
+            if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                continue
+            relative = path.relative_to(root).as_posix()
+            if any(fnmatch.fnmatch(relative, pattern) for pattern in patterns):
+                continue
+            entries.append(
+                {
+                    "path": relative,
+                    "extension": path.suffix.lower(),
+                    "bytes": path.stat().st_size,
+                }
+            )
+    return entries
 
 
 @dataclass(frozen=True)
@@ -28,10 +92,12 @@ class ToolAgent:
         model: LocalModelClient,
         root: Path,
         *,
-        ask_permission: Callable[[str], bool] | None = None,
+        ask_permission: Callable[[str, str], bool] | None = None,
         trace: Callable[[str], None] | None = None,
         max_chars_per_document: int = 12_000,
         max_rounds: int = 8,
+        include_hidden: bool = False,
+        exclude_patterns: Iterable[str] = (),
     ) -> None:
         if max_chars_per_document <= 0 or max_rounds <= 0:
             raise ValueError("tool-agent limits must be positive")
@@ -42,6 +108,8 @@ class ToolAgent:
         self.trace = trace or (lambda _message: None)
         self.max_chars_per_document = max_chars_per_document
         self.max_rounds = max_rounds
+        self.include_hidden = include_hidden
+        self.exclude_patterns = list(exclude_patterns)
         self._documents: dict[str, DocumentInfo] = {}
         self._denied: set[str] = set()
 
@@ -93,17 +161,17 @@ class ToolAgent:
             },
         ]
 
-    def _approved(self, action: str) -> bool:
+    def _approved(self, action: str, category: str) -> bool:
         if self.ask_permission is None:
             return True
-        return self.ask_permission(action)
+        return self.ask_permission(action, category)
 
     def _list_documents(
         self, arguments: dict[str, object] | None = None
     ) -> dict[str, object]:
         arguments = arguments or {}
         requested_directory = arguments.get("directory")
-        target = self.root
+        target = self.workspace_root
         if requested_directory is not None:
             if not isinstance(requested_directory, str) or not requested_directory.strip():
                 return {"ok": False, "error": "directory must be a non-empty string"}
@@ -115,28 +183,28 @@ class ToolAgent:
                 target.relative_to(self.workspace_root)
             except ValueError:
                 return {"ok": False, "error": "directory must stay inside the workspace"}
-            self.root = target
 
-        action = f"list documents under {target}"
+        action = f"listar documentos em {target}"
         self.trace(f"tool:permission-required name=list_documents action={action!r}")
-        if not self._approved(action):
+        if not self._approved(action, "list"):
             self.trace("tool:denied name=list_documents")
             return {"ok": False, "error": "permission denied for listing documents"}
         if not target.exists() or not target.is_dir():
             return {"ok": False, "error": f"not a directory: {target}"}
 
-        entries: list[dict[str, object]] = []
-        for path in sorted(target.rglob("*")):
-            if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                continue
-            relative = path.relative_to(target).as_posix()
-            entries.append(
-                {
-                    "path": relative,
-                    "extension": path.suffix.lower(),
-                    "bytes": path.stat().st_size,
-                }
-            )
+        prefix = ""
+        if target != self.workspace_root:
+            prefix = target.relative_to(self.workspace_root).as_posix() + "/"
+        entries = scan_documents(
+            target,
+            include_hidden=self.include_hidden,
+            exclude_patterns=self.exclude_patterns,
+        )
+        if prefix:
+            for entry in entries:
+                # Report paths relative to the workspace root so read_document
+                # can resolve them unambiguously.
+                entry["path"] = prefix + str(entry["path"])
         self.trace(f"tool:result name=list_documents count={len(entries)}")
         return {"ok": True, "documents": entries}
 
@@ -179,9 +247,9 @@ class ToolAgent:
         if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
             return {"ok": False, "error": "unsupported document extension"}
 
-        action = f"read document {normalized_path}"
+        action = f"ler o documento {normalized_path}"
         self.trace(f"tool:permission-required name=read_document action={action!r}")
-        if not self._approved(action):
+        if not self._approved(action, "read"):
             self.trace(f"tool:denied name=read_document path={normalized_path}")
             self._denied.add(normalized_path)
             return {"ok": False, "error": f"permission denied for {normalized_path}"}
@@ -252,7 +320,6 @@ class ToolAgent:
             message["tool_name"] = name
         return message
 
-
     def run(self, request: str | None = None) -> ToolAgentResult:
         """Run one model request through the tool loop."""
         if not self.root.exists() or not self.root.is_dir():
@@ -277,7 +344,6 @@ class ToolAgent:
             },
         ]
 
-        listed_paths: set[str] = set()
         list_called = False
         for round_number in range(1, self.max_rounds + 1):
             self.trace(f"llm:request round={round_number} messages={len(messages)} tools=2")
@@ -300,23 +366,6 @@ class ToolAgent:
                         }
                     )
                     continue
-                remaining = sorted(listed_paths - set(self._documents) - self._denied)
-                if remaining:
-                    self.trace(
-                        "agent:reminder model must read remaining documents "
-                        f"paths={remaining}"
-                    )
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "You listed documents but have not read these paths: "
-                                + ", ".join(remaining)
-                                + ". Call read_document for each remaining path before answering."
-                            ),
-                        }
-                    )
-                    continue
                 self.trace(f"llm:final chars={len(response.content)}")
                 return ToolAgentResult(list(self._documents.values()), response.content)
 
@@ -333,13 +382,6 @@ class ToolAgent:
                     if name == "list_documents":
                         list_called = True
                     result = self._execute_tool(name, arguments)
-                    if name == "list_documents" and result.get("ok"):
-                        entries = result.get("documents")
-                        listed_paths = {
-                            entry["path"]
-                            for entry in entries
-                            if isinstance(entry, dict) and isinstance(entry.get("path"), str)
-                        } if isinstance(entries, list) else set()
                 messages.append(self._tool_message(call, name, result))
                 self.trace(
                     f"llm:tool-result name={name} chars={len(json.dumps(result, ensure_ascii=False))}"

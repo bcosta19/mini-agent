@@ -1,19 +1,27 @@
 """Study implementation of a local-model document agent."""
 
-from .agent import DocumentAgent, DocumentInfo, ReadPermissionDenied
 from .commands import CommandPermissionDenied, CommandResult, CommandRunner
 from .local_model import ChatResponse, LocalModelClient
-from .tool_agent import ToolAgent, ToolAgentResult
+from .tool_agent import (
+    SUPPORTED_EXTENSIONS,
+    DocumentInfo,
+    ToolAgent,
+    ToolAgentResult,
+    scan_documents,
+)
+
+__version__ = "0.1.0"
 
 __all__ = [
+    "ChatResponse",
     "CommandPermissionDenied",
     "CommandResult",
     "CommandRunner",
-    "DocumentAgent",
     "DocumentInfo",
-    "ReadPermissionDenied",
-    "ChatResponse",
+    "LocalModelClient",
+    "SUPPORTED_EXTENSIONS",
     "ToolAgent",
     "ToolAgentResult",
-    "LocalModelClient",
+    "__version__",
+    "scan_documents",
 ]

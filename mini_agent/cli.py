@@ -9,10 +9,15 @@ import sys
 from pathlib import Path
 from typing import Callable
 
-from .agent import DocumentAgent, ReadPermissionDenied
+from . import __version__
 from .commands import CommandPermissionDenied, CommandResult, CommandRunner
 from .local_model import LocalModelClient, LocalModelError
-from .tool_agent import ToolAgent
+from .tool_agent import ToolAgent, scan_documents
+
+
+class ListPermissionDenied(RuntimeError):
+    """Raised when the user does not approve listing documents."""
+
 
 class SummaryWritePermissionDenied(RuntimeError):
     """Raised when the user does not approve writing the summary file."""
@@ -71,62 +76,73 @@ def _colors_enabled(mode: str, stream) -> bool:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mini-agent",
-        description="List local text documents and summarize them with a configured model.",
+        description="Lista documentos de texto locais e resume o conteúdo com um modelo configurado.",
     )
     parser.add_argument(
         "root",
         nargs="?",
         type=Path,
         default=Path("."),
-        help="directory to scan recursively (default: current directory)",
+        help="diretório para varrer recursivamente (padrão: diretório atual)",
     )
     parser.add_argument(
         "--model",
         default=None,
-        help="model name (default: MODEL or LOCAL_MODEL or llama3.2:latest)",
+        help="nome do modelo (padrão: MODEL ou LOCAL_MODEL ou llama3.2:latest)",
     )
     parser.add_argument(
         "--provider",
         choices=("auto", "ollama", "openai"),
         default=None,
-        help="model provider (default: auto; API key selects openai)",
+        help="provedor do modelo (padrão: auto; uma chave de API seleciona openai)",
     )
     parser.add_argument(
         "--api-key",
         default=None,
-        help="API key (default: MODEL_API_KEY, OPENAI_API_KEY, or LOCAL_MODEL_API_KEY)",
+        help="chave de API (padrão: MODEL_API_KEY, OPENAI_API_KEY ou LOCAL_MODEL_API_KEY)",
     )
     parser.add_argument(
         "--url",
         default=None,
-        help="model base URL (default depends on provider)",
+        help="URL base do modelo (padrão depende do provedor)",
     )
     parser.add_argument(
         "--list-only",
         action="store_true",
-        help="discover documents without contacting the model",
+        help="lista os documentos sem contatar o modelo e sem ler o conteúdo",
     )
     parser.add_argument(
         "--chat",
         action="store_true",
-        help="start an interactive chat until exit, quit, or Ctrl-D",
+        help="inicia um chat interativo até exit, quit ou Ctrl-D",
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="print machine-readable JSON instead of formatted output",
+        help="imprime JSON legível por máquina em vez de texto formatado",
     )
     parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
-        help="print the agent's steps and tool activity to stderr",
+        help="mostra os passos do agente e a atividade de ferramentas no stderr",
     )
     parser.add_argument(
         "--color",
         choices=("auto", "always", "never"),
         default="auto",
-        help="colorize terminal output (default: auto; respects NO_COLOR)",
+        help="colorir a saída do terminal (padrão: auto; respeita NO_COLOR)",
+    )
+    parser.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="aprova todas as ações sem perguntar (inseguro; útil para automação)",
+    )
+    parser.add_argument(
+        "--no-summary",
+        action="store_true",
+        help="não grava o resumo em arquivo; apenas exibe na saída",
     )
     parser.add_argument(
         "--summary-file",
@@ -134,31 +150,48 @@ def build_parser() -> argparse.ArgumentParser:
         dest="summary_file",
         type=Path,
         default=Path("summary.md"),
-        help="write the model summary here (default: summary.md; overwritten)",
+        help="grava o resumo do modelo neste arquivo (padrão: summary.md; sobrescrito)",
     )
     parser.add_argument(
         "--command",
         action="append",
         default=[],
-        metavar="COMMAND",
-        help="run a command after permission approval; repeat for multiple commands",
+        metavar="COMANDO",
+        help="executa um comando após aprovação; repita para vários comandos",
     )
     parser.add_argument(
         "--command-cwd",
         default=None,
-        help="working directory for approved commands (default: current directory)",
+        help="diretório de trabalho dos comandos aprovados (padrão: diretório atual)",
     )
     parser.add_argument(
         "--max-document-chars",
         type=int,
         default=12_000,
-        help="maximum characters read from each document (default: 12000)",
+        help="máximo de caracteres lidos de cada documento (padrão: 12000)",
     )
     parser.add_argument(
-        "--max-prompt-chars",
+        "--max-rounds",
         type=int,
-        default=60_000,
-        help="maximum characters sent to the model (default: 60000)",
+        default=8,
+        help="máximo de rodadas do loop de ferramentas (padrão: 8)",
+    )
+    parser.add_argument(
+        "--include-hidden",
+        action="store_true",
+        help="inclui arquivos e diretórios ocultos na varredura",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PADRÃO",
+        help="ignora caminhos que casam com o padrão glob; repita para vários",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     return parser
 
@@ -176,34 +209,52 @@ def _trace(enabled: bool, *, color: bool = False):
     return emit
 
 
-def _ask_permission(action: str, *, color: bool = False) -> bool:
-    """Ask on stderr/stdin and deny on EOF or any answer other than yes."""
-    print(_paint("\nPERMISSION REQUIRED", _BOLD + _MAGENTA, enabled=color), file=sys.stderr)
-    print(f"The agent wants to perform: {action}", file=sys.stderr)
-    print("Approve? [y/N] ", end="", file=sys.stderr)
-    try:
-        answer = input()
-    except EOFError:
-        answer = ""
-    approved = answer.strip().lower() in {"y", "yes"}
-    status = "approved" if approved else "denied"
-    status_color = _GREEN if approved else _RED
-    print(
-        f"[permission] {_paint(status, status_color, enabled=color)}",
-        file=sys.stderr,
-    )
-    return approved
+class PermissionPrompter:
+    """Deny-by-default prompts with per-category session memory and assume-yes.
 
+    Answers: ``s``/``sim``/``y``/``yes`` approve once, ``a`` approves that
+    action category for the rest of the session, anything else denies.
+    """
 
-def _print_documents(documents: list, *, as_json: bool, color: bool = False) -> None:
-    if as_json:
-        return
-    print(_paint(f"Documentos encontrados: {len(documents)}", _BOLD + _CYAN, enabled=color))
-    for document in documents:
-        truncated = " (truncado)" if document.truncated else ""
+    def __init__(self, *, color: bool = False, assume_yes: bool = False) -> None:
+        self._color = color
+        self._assume_yes = assume_yes
+        self._always: set[str] = set()
+
+    def __call__(self, action: str, category: str) -> bool:
+        if self._assume_yes or category in self._always:
+            return True
+        print(_paint("\nPERMISSÃO NECESSÁRIA", _BOLD + _MAGENTA, enabled=self._color), file=sys.stderr)
+        print(f"O agente deseja executar: {action}", file=sys.stderr)
+        print("Aprovar? [s=sim, N=não, a=sempre nesta sessão] ", end="", file=sys.stderr)
+        try:
+            answer = input()
+        except EOFError:
+            answer = ""
+        normalized = answer.strip().lower()
+        if normalized in {"a", "sempre", "always"}:
+            self._always.add(category)
+            approved = True
+        else:
+            approved = normalized in {"s", "sim", "y", "yes"}
+        status = "aprovado" if approved else "negado"
+        status_color = _GREEN if approved else _RED
         print(
-            f"- {_paint(document.path, _CYAN, enabled=color)} "
-            f"[{document.bytes} bytes, {document.characters} chars]"
+            f"[permissão] {_paint(status, status_color, enabled=self._color)}",
+            file=sys.stderr,
+        )
+        return approved
+
+
+def _print_documents(
+    documents: list[dict[str, object]], *, title: str, color: bool = False
+) -> None:
+    print(_paint(f"{title}: {len(documents)}", _BOLD + _CYAN, enabled=color))
+    for document in documents:
+        truncated = " (truncado)" if document.get("truncated") else ""
+        print(
+            f"- {_paint(str(document['path']), _CYAN, enabled=color)} "
+            f"[{document['bytes']} bytes]"
             f"{_paint(truncated, _YELLOW, enabled=color)}"
         )
 
@@ -223,12 +274,13 @@ def _print_commands(
         if result.stderr:
             print(f"{_paint('[stderr]', _RED, enabled=color)} {result.stderr.rstrip()}")
 
+
 def _chat_loop(
     model: LocalModelClient,
     args: argparse.Namespace,
     *,
     trace: Callable[[str], None],
-    ask_permission: Callable[[str], bool],
+    ask_permission: Callable[[str, str], bool],
     stdout_color: bool,
     stderr_color: bool,
 ) -> int:
@@ -278,6 +330,9 @@ def _chat_loop(
             model,
             args.root,
             max_chars_per_document=args.max_document_chars,
+            max_rounds=args.max_rounds,
+            include_hidden=args.include_hidden,
+            exclude_patterns=args.exclude,
             trace=trace,
             ask_permission=ask_permission,
         )
@@ -287,20 +342,23 @@ def _chat_loop(
             print(_paint(f"Erro: {exc}", _RED, enabled=stderr_color), file=sys.stderr)
             continue
 
-        try:
-            _write_summary(
-                result.summary,
-                args.summary_file,
-                ask_permission=ask_permission,
-                trace=trace,
-            )
-        except SummaryWritePermissionDenied as exc:
-            print(_paint(f"Permission denied: {exc}", _RED, enabled=stderr_color), file=sys.stderr)
+        if not args.no_summary:
+            try:
+                _write_summary(
+                    result.summary,
+                    args.summary_file,
+                    ask_permission=ask_permission,
+                    trace=trace,
+                )
+            except SummaryWritePermissionDenied as exc:
+                print(_paint(f"Permissão negada: {exc}", _RED, enabled=stderr_color), file=sys.stderr)
 
         history.append((request, result.summary))
         trace(f"chat:response chars={len(result.summary)}")
         if args.json:
-            print(_json_output(result.documents, result.summary, []))
+            print(_json_output(
+                [doc.as_public_dict() for doc in result.documents], result.summary, []
+            ))
         else:
             print(_paint("Assistente:", _BOLD + _GREEN, enabled=stdout_color))
             print(result.summary)
@@ -308,20 +366,19 @@ def _chat_loop(
     return 0
 
 
-
 def _write_summary(
     summary: str,
     path: Path,
     *,
-    ask_permission: Callable[[str], bool],
+    ask_permission: Callable[[str, str], bool],
     trace: Callable[[str], None],
 ) -> None:
     """Ask permission and persist the model's final summary as UTF-8 text."""
-    action = f"write summary to {path}"
+    action = f"gravar o resumo em {path}"
     trace(f"summary:permission-required action={action!r}")
-    if not ask_permission(action):
+    if not ask_permission(action, "summary"):
         trace("summary:denied")
-        raise SummaryWritePermissionDenied(f"write denied: {path}")
+        raise SummaryWritePermissionDenied(f"gravação negada: {path}")
     trace("summary:approved")
     path.parent.mkdir(parents=True, exist_ok=True)
     content = summary.rstrip() + "\n"
@@ -329,10 +386,10 @@ def _write_summary(
     trace(f"summary:file path={path} chars={len(summary)}")
 
 
-def _json_output(documents: list, summary: str, commands: list[CommandResult]) -> str:
+def _json_output(documents: list[dict[str, object]], summary: str, commands: list[CommandResult]) -> str:
     return json.dumps(
         {
-            "documents": [document.as_public_dict() for document in documents],
+            "documents": documents,
             "summary": summary,
             "commands": [result.as_public_dict() for result in commands],
         },
@@ -340,12 +397,18 @@ def _json_output(documents: list, summary: str, commands: list[CommandResult]) -
         indent=2,
     )
 
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.chat and args.command:
+        parser.error("--chat não pode ser combinado com --command")
+    if args.chat and args.list_only:
+        parser.error("--chat não pode ser combinado com --list-only")
     stdout_color = _colors_enabled(args.color, sys.stdout)
     stderr_color = _colors_enabled(args.color, sys.stderr)
     trace = _trace(args.verbose, color=stderr_color)
-    ask_permission = lambda action: _ask_permission(action, color=stderr_color)
+    ask_permission = PermissionPrompter(color=stderr_color, assume_yes=args.yes)
     command_results: list[CommandResult] = []
     try:
         trace("agent:initialized")
@@ -355,6 +418,8 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.url,
             provider=args.provider,
         )
+        if not args.root.exists() or not args.root.is_dir():
+            raise FileNotFoundError(f"diretório de documentos não existe: {args.root}")
         if args.chat:
             return _chat_loop(
                 model,
@@ -365,27 +430,34 @@ def main(argv: list[str] | None = None) -> int:
                 stderr_color=stderr_color,
             )
         if args.list_only:
-            agent = DocumentAgent(
-                model,
-                max_chars_per_document=args.max_document_chars,
-                max_prompt_chars=args.max_prompt_chars,
-                trace=trace,
-                ask_permission=ask_permission,
+            action = f"listar documentos em {args.root}"
+            trace(f"read:permission-required action={action!r}")
+            if not ask_permission(action, "list"):
+                trace("read:denied")
+                raise ListPermissionDenied(f"listagem negada: {args.root}")
+            trace("read:approved")
+            documents: list[dict[str, object]] = scan_documents(
+                args.root,
+                include_hidden=args.include_hidden,
+                exclude_patterns=args.exclude,
             )
-            documents = agent.list_documents(args.root)
+            trace(f"scan:done documents={len(documents)}")
             summary = ""
         else:
             tool_agent = ToolAgent(
                 model,
                 args.root,
                 max_chars_per_document=args.max_document_chars,
+                max_rounds=args.max_rounds,
+                include_hidden=args.include_hidden,
+                exclude_patterns=args.exclude,
                 trace=trace,
                 ask_permission=ask_permission,
             )
             result = tool_agent.run()
-            documents = result.documents
+            documents = [doc.as_public_dict() for doc in result.documents]
             summary = result.summary
-        if not args.list_only:
+        if not args.list_only and not args.no_summary:
             _write_summary(
                 summary,
                 args.summary_file,
@@ -399,15 +471,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(_json_output(documents, summary, command_results))
         else:
-            _print_documents(documents, as_json=False, color=stdout_color)
+            title = "Documentos encontrados" if args.list_only else "Documentos lidos"
+            _print_documents(documents, title=title, color=stdout_color)
             _print_commands(command_results, as_json=False, color=stdout_color)
             if not args.list_only:
                 print(f"\n{_paint('Resumo:', _BOLD + _GREEN, enabled=stdout_color)}\n")
                 print(summary)
         trace("agent:finished")
         return 0
-    except (CommandPermissionDenied, ReadPermissionDenied, SummaryWritePermissionDenied) as exc:
-        print(_paint(f"Permission denied: {exc}", _RED, enabled=stderr_color), file=sys.stderr)
+    except (CommandPermissionDenied, ListPermissionDenied, SummaryWritePermissionDenied) as exc:
+        print(_paint(f"Permissão negada: {exc}", _RED, enabled=stderr_color), file=sys.stderr)
         return 3
     except (FileNotFoundError, NotADirectoryError, OSError, ValueError, LocalModelError) as exc:
         print(_paint(f"Erro: {exc}", _RED, enabled=stderr_color), file=sys.stderr)
